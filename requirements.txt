@@ -1,0 +1,5 @@
+fast-flights==3.1.0
+primp==2.0.2
+selectolax==1.0.2
+protobuf==7.37.0
+typing_extensions

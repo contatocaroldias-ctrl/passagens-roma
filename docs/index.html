@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Passagens para Roma</title>
+<style>
+:root{color-scheme:light;--fundo:#f6f6f4;--cartao:#fff;--texto:#191919;--suave:#666;--linha:#e4e4e0;--gyn:#257de0;--bsb:#f47230}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--fundo:#111;--cartao:#191919;--texto:#efefef;--suave:#9c9c9c;--linha:#2e2e2e;--gyn:#338ced;--bsb:#e76624}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--fundo);color:var(--texto);font:15px/1.5 system-ui,sans-serif}
+main{max-width:860px;margin:auto;padding:16px}
+h1{font-size:22px;margin:8px 0 0}h2{font-size:16px;margin:28px 0 8px}
+.suave{color:var(--suave);font-size:13px}
+.cartoes{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin-top:16px}
+.cartao{background:var(--cartao);border:1px solid var(--linha);border-radius:12px;padding:14px}
+.preco{font-size:30px;font-weight:700}
+.marca{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px}
+a{color:var(--gyn)}
+.tabela{overflow-x:auto;background:var(--cartao);border:1px solid var(--linha);border-radius:12px}
+table{border-collapse:collapse;width:100%;font-size:13px}
+th,td{padding:8px 10px;border-bottom:1px solid var(--linha);text-align:left;white-space:nowrap}
+tr:last-child td{border-bottom:0}
+.aviso{border:1px solid var(--bsb);border-radius:10px;padding:10px;margin-top:12px}
+#grafico{position:relative;background:var(--cartao);border:1px solid var(--linha);border-radius:12px;padding:10px}
+#grafico svg{display:block;width:100%;height:auto;touch-action:pan-y}
+#dica{position:absolute;display:none;pointer-events:none;background:var(--cartao);border:1px solid var(--linha);border-radius:8px;padding:6px 10px;font-size:12px;white-space:nowrap}
+summary{cursor:pointer;margin:10px 0}
+</style>
+</head>
+<body>
+<main>
+  <h1>Passagens para Roma</h1>
+  <div class="suave">Só ida · 2 adultos · LATAM · econômica · janeiro e fevereiro de 2027</div>
+  <div class="suave" id="status">Carregando…</div>
+  <div id="alerta-parado"></div>
+  <div class="cartoes" id="cartoes"></div>
+  <p id="comparacao"></p>
+  <h2>Histórico: menor preço atual para 2 pessoas</h2>
+  <div id="legenda" class="suave"></div>
+  <div id="grafico"><div id="dica"></div></div>
+  <details><summary class="suave">Ver histórico em tabela</summary><div class="tabela" id="tab-hist"></div></details>
+  <div id="datas"></div>
+  <h2>Central de alertas</h2>
+  <div class="tabela" id="alertas"></div>
+  <p class="suave">Preços lidos do Google Voos. Confirme o valor final e as taxas no site da LATAM antes de comprar.</p>
+</main>
+<script>
+const ORIGENS = {GYN: "Goiânia", BSB: "Brasília"};
+const reais = v => "R$ " + Math.round(v).toLocaleString("pt-BR");
+const dataBR = s => s.slice(8,10) + "/" + s.slice(5,7) + "/" + s.slice(0,4);
+const quando = s => s.slice(8,10) + "/" + s.slice(5,7) + " " + s.slice(11,16);
+const duracao = m => Math.floor(m/60) + "h" + String(m%60).padStart(2,"0");
+const $ = id => document.getElementById(id);
+
+function el(tag, attrs = {}, ...filhos) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+  n.append(...filhos);
+  return n;
+}
+function link(url, texto) {
+  return String(url).startsWith("https://") ? el("a", {href: url, target: "_blank", rel: "noopener"}, texto) : texto;
+}
+function tabela(destino, cabecalho, linhas, vazio) {
+  if (!linhas.length) return destino.replaceChildren(el("table", {}, el("tr", {}, el("td", {}, vazio))));
+  destino.replaceChildren(el("table", {},
+    el("tr", {}, ...cabecalho.map(c => el("th", {}, c))),
+    ...linhas.map(l => el("tr", {}, ...l.map(c => el("td", {}, c))))));
+}
+function marca(origem) {
+  return el("span", {class: "marca", style: `background:var(--${origem.toLowerCase()})`});
+}
+
+async function carregar() {
+  // no GitHub Pages, lê o arquivo direto do repositório, que o robô atualiza
+  const dono = location.hostname.match(/^(.+)\.github\.io$/);
+  const repo = location.pathname.split("/")[1];
+  const enderecos = ["dados.json"];
+  if (dono && repo) enderecos.unshift(`https://raw.githubusercontent.com/${dono[1]}/${repo}/HEAD/docs/dados.json`);
+  for (const url of enderecos) {
+    try {
+      const r = await fetch(url + "?t=" + Date.now(), {cache: "no-store"});
+      if (r.ok) return await r.json();
+    } catch (e) { /* tenta o próximo */ }
+  }
+  return null;
+}
+
+function mostrar(d) {
+  if (!d || !d.atualizado) {
+    $("status").textContent = "Ainda não há preços. Eles aparecem depois da primeira busca que der certo.";
+    return;
+  }
+  const meta = d.meta_total, pessoas = d.adultos;
+  const classe = t => t < meta ? "✅ Excelente" : t <= meta * 1.15 ? "🟡 Acompanhável" : "🔴 Fora da meta";
+  const limite = Date.now() - 6 * 3600e3;
+  $("status").textContent = `Atualizado em ${quando(d.atualizado)} · meta ${reais(meta)} para ${pessoas}`;
+  if (Date.now() - new Date(d.atualizado) > 3 * 3600e3)
+    $("alerta-parado").replaceChildren(el("div", {class: "aviso"}, "⚠️ Sem preços novos há mais de 3 horas. Veja a aba Actions no GitHub."));
+
+  const atuais = {};
+  $("cartoes").replaceChildren();
+  $("datas").replaceChildren();
+  for (const [o, nome] of Object.entries(ORIGENS)) {
+    const frescas = Object.entries((d.datas || {})[o] || {})
+      .filter(([, r]) => new Date(r.visto) >= limite)
+      .sort((a, b) => a[1].total - b[1].total);
+    const cartao = el("div", {class: "cartao"}, el("div", {}, marca(o), `${nome} (${o}) → FCO`));
+    if (frescas.length) {
+      const [data, r] = frescas[0];
+      atuais[o] = r.total;
+      cartao.append(
+        el("div", {class: "preco"}, reais(r.total)),
+        el("div", {}, `${reais(r.total / pessoas)} por pessoa · ${dataBR(data)}`),
+        el("div", {}, classe(r.total)),
+        el("div", {}, link(r.link_latam, "Conferir na LATAM"), " · ", link(r.link_google, "Google Voos")));
+    } else cartao.append(el("div", {}, "Sem tarifa confirmada nas últimas 6 horas."));
+    const rec = (d.recorde || {})[o];
+    if (rec) cartao.append(el("div", {class: "suave"},
+      `Menor já visto: ${reais(rec.total)} para ${dataBR(rec.data)}, em ${quando(rec.visto)}`));
+    $("cartoes").append(cartao);
+
+    const caixa = el("div", {class: "tabela"});
+    $("datas").append(el("h2", {}, marca(o), `Melhores datas saindo de ${nome}`), caixa);
+    tabela(caixa, ["Data", "Total (2)", "Por pessoa", "Escalas", "Duração", "Companhias", "Visto", "Comprar"],
+      frescas.slice(0, 10).map(([data, r]) => [dataBR(data), reais(r.total), reais(r.total / pessoas),
+        `${r.escalas} (${r.rota})${r.troca_aeroporto ? " ⚠️ troca de aeroporto" : ""}`,
+        duracao(r.duracao), r.cias.join(", "), quando(r.visto), link(r.link_latam, "LATAM")]),
+      "Sem tarifas recentes.");
+  }
+  const [a, b] = Object.keys(atuais).sort((x, y) => atuais[x] - atuais[y]);
+  $("comparacao").textContent = b ? `Agora compensa mais sair de ${ORIGENS[a]}: ${reais(atuais[b] - atuais[a])} a menos.` : "";
+
+  tabela($("alertas"), ["Quando", "Origem", "Data do voo", "Total (2)", "Tipo"],
+    (d.alertas || []).slice().reverse().slice(0, 30).map(x => [quando(x.t), ORIGENS[x.origem], dataBR(x.data),
+      reais(x.total), x.tipo === "meta" ? "✅ abaixo da meta" : "📉 queda"]),
+    "Nenhum alerta ainda.");
+
+  const hist = d.historico || [];
+  tabela($("tab-hist"), ["Quando", "Goiânia", "Brasília"],
+    hist.slice(-72).reverse().map(p => [quando(p.t), p.GYN ? reais(p.GYN) : "–", p.BSB ? reais(p.BSB) : "–"]),
+    "Sem histórico.");
+  grafico(hist, meta);
+}
+
+function grafico(hist, meta) {
+  const caixa = $("grafico"), dica = $("dica"), NS = "http://www.w3.org/2000/svg";
+  caixa.querySelector("svg")?.remove();
+  const L = Math.max(320, caixa.clientWidth - 20), A = 260, m = {e: 62, d: 72, c: 12, b: 26};
+  const valores = hist.flatMap(p => [p.GYN, p.BSB]).filter(Boolean);
+  if (!valores.length) return;
+  let min = Math.min(...valores, meta), max = Math.max(...valores, meta);
+  const folga = (max - min) * .1 || 500; min = Math.max(0, min - folga); max += folga;
+  const t = hist.map(p => +new Date(p.t)), t0 = t[0], t1 = t[t.length - 1];
+  const x = v => t1 === t0 ? (L - m.d + m.e) / 2 : m.e + (v - t0) / (t1 - t0) * (L - m.e - m.d);
+  const y = v => m.c + (max - v) / (max - min) * (A - m.c - m.b);
+  const s = document.createElementNS(NS, "svg");
+  s.setAttribute("viewBox", `0 0 ${L} ${A}`);
+  s.setAttribute("role", "img");
+  s.setAttribute("aria-label", "Histórico do menor preço para duas pessoas, por origem");
+  const add = (tag, at, texto) => {
+    const n = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(at)) n.setAttribute(k, v);
+    if (texto) n.textContent = texto;
+    s.append(n); return n;
+  };
+  const rotulo = {fill: "var(--suave)", "font-size": 11};
+  for (let i = 0; i <= 4; i++) {
+    const v = min + (max - min) * i / 4;
+    add("line", {x1: m.e, x2: L - m.d, y1: y(v), y2: y(v), stroke: "var(--linha)"});
+    add("text", {...rotulo, x: m.e - 6, y: y(v) + 4, "text-anchor": "end"}, reais(v));
+  }
+  add("line", {x1: m.e, x2: L - m.d, y1: y(meta), y2: y(meta), stroke: "var(--suave)", "stroke-width": 1.5, "stroke-dasharray": "6 4"});
+  add("text", {...rotulo, x: L - m.d + 6, y: y(meta) + 4}, "meta");
+  add("text", {...rotulo, x: m.e, y: A - 8}, quando(hist[0].t));
+  if (t1 !== t0) add("text", {...rotulo, x: L - m.d, y: A - 8, "text-anchor": "end"}, quando(hist[hist.length - 1].t));
+
+  const pontas = [];
+  for (const [o, nome] of Object.entries(ORIGENS)) {
+    const cor = `var(--${o.toLowerCase()})`;
+    let caminho = "", solto = true, ultimo = null;
+    hist.forEach((p, i) => {
+      if (!p[o]) { solto = true; return; }
+      caminho += `${solto ? "M" : "L"}${x(t[i])},${y(p[o])}`;
+      solto = false; ultimo = [x(t[i]), y(p[o])];
+    });
+    add("path", {d: caminho, fill: "none", stroke: cor, "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round"});
+    if (ultimo) {
+      add("circle", {cx: ultimo[0], cy: ultimo[1], r: 4, fill: cor, stroke: "var(--cartao)", "stroke-width": 2});
+      pontas.push({nome, x: ultimo[0], y: ultimo[1]});
+    }
+  }
+  pontas.sort((p, q) => p.y - q.y);
+  if (pontas.length === 2 && pontas[1].y - pontas[0].y < 13) { pontas[0].y -= 7; pontas[1].y += 7; }
+  pontas.forEach(p => add("text", {fill: "var(--texto)", "font-size": 11, x: p.x + 8, y: p.y + 4}, p.nome));
+
+  const guia = add("line", {y1: m.c, y2: A - m.b, stroke: "var(--suave)", visibility: "hidden"});
+  s.addEventListener("pointermove", ev => {
+    const r = s.getBoundingClientRect(), px = (ev.clientX - r.left) * L / r.width;
+    let i = 0;
+    t.forEach((v, k) => { if (Math.abs(x(v) - px) < Math.abs(x(t[i]) - px)) i = k; });
+    const p = hist[i];
+    guia.setAttribute("x1", x(t[i])); guia.setAttribute("x2", x(t[i])); guia.setAttribute("visibility", "visible");
+    dica.replaceChildren(el("div", {}, quando(p.t)),
+      ...Object.entries(ORIGENS).map(([o, n]) => el("div", {}, marca(o), `${n}: ${p[o] ? reais(p[o]) : "–"}`)));
+    dica.style.display = "block";
+    const esquerda = x(t[i]) * r.width / L + 18;
+    dica.style.left = (esquerda + dica.offsetWidth > r.width ? esquerda - dica.offsetWidth - 16 : esquerda) + "px";
+    dica.style.top = "20px";
+  });
+  s.addEventListener("pointerleave", () => { dica.style.display = "none"; guia.setAttribute("visibility", "hidden"); });
+  caixa.append(s);
+  $("legenda").replaceChildren(marca("GYN"), "Goiânia   ", marca("BSB"), "Brasília   ┄ meta");
+}
+
+carregar().then(mostrar);
+</script>
+</body>
+</html>
