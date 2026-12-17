@@ -7,6 +7,7 @@ Para mudar metas ou datas, edite o bloco "AJUSTES".
 import json
 import os
 import random
+import re
 import statistics
 import time
 import urllib.parse
@@ -15,7 +16,11 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from fast_flights import FlightQuery, Passengers, create_query, get_flights
+from fast_flights import FlightQuery, Passengers, create_query
+from fast_flights.exceptions import FlightsNotFound
+from fast_flights.fetcher import URL as URL_GOOGLE_VOOS
+from fast_flights.parser import parse
+from primp import Client
 
 # ---------------- AJUSTES ----------------
 ORIGENS = ("GYN", "BSB")
@@ -41,6 +46,48 @@ DIAS = ["seg", "ter", "qua", "qui", "sex", "sáb", "dom"]
 
 
 # ---------- busca ----------
+# Cookies de "aceito" do Google: sem eles, o Google pode mostrar uma página de
+# consentimento no lugar dos voos.
+COOKIES_GOOGLE = {"SOCS": "CAESEwgDEgk0ODE3Nzk3MjQaAmVuIAEaBgiA_LyaBg", "CONSENT": "YES+"}
+_mostrou_trecho = False
+
+
+class BuscaFalhou(Exception):
+    """A página do Google não veio como esperado. A mensagem diz o que veio."""
+
+
+def _texto_visivel(html):
+    html = re.sub(r"(?is)<(script|style).*?</\1>", " ", html)
+    return re.sub(r"\s+", " ", re.sub(r"(?s)<[^>]+>", " ", html)).strip()
+
+
+def _descrever(resposta, html, erro):
+    global _mostrou_trecho
+    titulo = re.search(r"(?is)<title[^>]*>(.*?)</title>", html)
+    titulo = re.sub(r"\s+", " ", titulo.group(1)).strip()[:80] if titulo else "sem título"
+    site = urllib.parse.urlparse(str(resposta.url)).netloc
+    if not _mostrou_trecho:  # uma vez por rodada, para diagnóstico (texto público da página)
+        _mostrou_trecho = True
+        print("Trecho da página recebida:", _texto_visivel(html)[:400])
+    return (f"HTTP {resposta.status_code}, site {site}, título '{titulo}', "
+            f"{len(html)} caracteres, {'com' if 'ds:1' in html else 'sem'} dados de voos "
+            f"({type(erro).__name__})")
+
+
+def buscar(consulta):
+    """Baixa a página do Google Voos e lê os voos. Se falhar, diz o motivo."""
+    cliente = Client(impersonate="chrome_145", impersonate_os="macos", referer=True,
+                     cookie_store=True, timeout=30)
+    resposta = cliente.get(URL_GOOGLE_VOOS, params=consulta.params(), cookies=COOKIES_GOOGLE)
+    html = resposta.text or ""
+    try:
+        return parse(html)
+    except FlightsNotFound:
+        return []
+    except Exception as erro:
+        raise BuscaFalhou(_descrever(resposta, html, erro)) from None
+
+
 def montar_consulta(origem, dia, adultos):
     return create_query(
         flights=[FlightQuery(date=dia.isoformat(), from_airport=origem,
@@ -85,7 +132,7 @@ def _resumir(voo):
 def consultar(origem, dia, adultos):
     """Ofertas com LATAM, da mais barata para a mais cara. Levanta erro se a busca falhar."""
     ofertas = []
-    for voo in get_flights(montar_consulta(origem, dia, adultos)):
+    for voo in buscar(montar_consulta(origem, dia, adultos)):
         if not voo.price or not voo.flights:
             continue
         primeiro, ultimo = voo.flights[0], voo.flights[-1]
@@ -314,19 +361,24 @@ def resumo_diario(estado, agora, ok, falhou):
         estado["ultimo_resumo"] = hoje
 
 
-def avisar_falhas(estado, ok):
+def avisar_falhas(estado, ok, motivo=None):
     if ok:
         if estado.get("avisou_falha"):
             enviar("✅ O monitor voltou a conseguir buscar preços.")
         estado["falhas_seguidas"], estado["avisou_falha"] = 0, False
         estado["ja_funcionou"] = True
+        estado.pop("ultima_falha", None)
         return
     estado["falhas_seguidas"] += 1
+    if motivo:
+        estado["ultima_falha"] = motivo
     limite = 3 if estado.get("ja_funcionou") else 1
     if estado["falhas_seguidas"] >= limite and not estado.get("avisou_falha"):
         if enviar("⚠️ O monitor não está conseguindo buscar preços no Google Voos "
                   f"({estado['falhas_seguidas']} rodada(s) seguidas). Ele continua tentando "
-                  "de hora em hora. Se não voltar em 1 dia, veja a aba Actions no GitHub."):
+                  "de hora em hora.\n\n"
+                  f"Motivo: {estado.get('ultima_falha', 'não identificado')}\n\n"
+                  "Se não voltar em 1 dia, veja a aba Actions no GitHub."):
             estado["avisou_falha"] = True
 
 
@@ -347,7 +399,7 @@ def rodar(agora=None, pausar=time.sleep):
     fila = [item for par in zip(*planos) for item in par]  # alterna GYN e BSB
 
     ok = falhou = seguidas = 0
-    modo, conferido, novidades = estado.get("modo_preco"), False, []
+    modo, conferido, novidades, motivo = estado.get("modo_preco"), False, [], None
     for origem, dia in fila:
         iso = dia.isoformat()
         estado["tentado"][origem][iso] = agora.isoformat()
@@ -356,7 +408,9 @@ def rodar(agora=None, pausar=time.sleep):
         except Exception as erro:
             falhou += 1
             seguidas += 1
-            print(f"{origem} {iso}: falhou ({type(erro).__name__}: {str(erro)[:120]})")
+            detalhe = f"{type(erro).__name__}: {erro}"[:400]
+            motivo = motivo or detalhe
+            print(f"{origem} {iso}: falhou ({detalhe})")
             if seguidas >= FALHAS_PARA_DESISTIR:
                 print("Muitas falhas seguidas; parando até a próxima hora.")
                 break
@@ -389,7 +443,8 @@ def rodar(agora=None, pausar=time.sleep):
             print(f"{origem} {iso}: {reais(registro['total'])} para {ADULTOS}")
         pausar(random.uniform(*PAUSA))
 
-    avisar_falhas(estado, ok)
+    avisar_falhas(estado, ok, motivo)
+    print(f"Datas com voo LATAM nesta rodada: {len(novidades)} de {ok} buscas ok.")
     if ok:
         alertar(estado, novidades, agora)
         avisar_recordes(estado, novidades, agora)
